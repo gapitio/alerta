@@ -45,7 +45,7 @@ class Blackout:
         self.service = kwargs.get('service', None) or list()
         self.resource = kwargs.get('resource', None)
         self.event = kwargs.get('event', None)
-        self.tags = kwargs.get('tags', None) or list()
+        self.tags = list({tag.strip() for tag in kwargs.get('tags', None) or list()})
         self.origin = kwargs.get('origin', None)
         self.customer = kwargs.get('customer', None)
         self.start_time = start_time
@@ -117,7 +117,7 @@ class Blackout:
             'service': self.service,
             'resource': self.resource,
             'event': self.event,
-            'tags': self.tags,
+            'tags': list(self.tags),
             'origin': self.origin,
             'customer': self.customer,
             'startTime': self.start_time,
