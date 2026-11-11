@@ -1438,43 +1438,59 @@ class Backend(Database):
         )
         return self._fetchone(select, query.vars).count
 
-    def get_notification_rules_active(self, alert):
-        select = """
-            WITH alert_triggers AS (
-                SELECT * from (select *, generate_subscripts(triggers,1) as s
-                FROM notification_rules) as foo
-                WHERE (start_time IS NULL OR start_time <= %(time)s) AND (end_time IS NULL OR end_time > %(time)s)
-                AND (days='{}' OR ARRAY[%(day)s] <@ days)
-                AND environment=%(environment)s
-                AND (
-                        (triggers[s].from_severity='{}' OR triggers[s].from_severity IS NULL OR ARRAY[%(previous_severity)s] <@ triggers[s].from_severity)
-                        AND (triggers[s].to_severity='{}' OR triggers[s].to_severity IS NULL OR ARRAY[%(severity)s] <@ triggers[s].to_severity)
-                        AND (triggers[s].status='{}' OR triggers[s].status IS NULL OR ARRAY[%(status)s] <@ triggers[s].status)
-                    )
-                AND (resource IS NULL OR resource=%(resource)s)
-                AND (service='{}' OR service <@ %(service)s)
-                AND (event IS NULL OR event=%(event)s)
-                AND active=true
-            ), alert_tags AS (
-                SELECT * from (select *, generate_subscripts(tags,1) as t from alert_triggers) as foo
-                WHERE (tags[t].all='{}' OR tags[t].all <@ %(tags)s)
-                    AND (tags[t].any='{}' OR tags[t].any && %(tags)s)
-            ), alert_excluded AS (
-                SELECT id FROM (select * FROM alert_tags, unnest(excluded_tags) as t("e_all","e_any")) as foo
-                WHERE NOT ("e_all"='{}' AND "e_any"='{}')
-                AND (
-                    ("e_all"='{}' AND %(tags)s && "e_any")
-                    OR ("e_any"='{}' AND %(tags)s @> "e_all")
-                    OR (%(tags)s @> "e_all" AND %(tags)s && "e_any")
-                )
-            )
+    def _get_notification_rules_matching(self, alert, status=None):
+        if status is None:
+            status_match = "(tr.status = '{}' OR tr.status IS NULL OR ARRAY[%(status)s] <@ tr.status)"
+            from_severity_null = 'OR tr.from_severity IS NULL '
+            to_severity_null = 'OR tr.to_severity IS NULL '
+        else:
+            status_match = 'ARRAY[%(status)s] <@ tr.status'
+            from_severity_null = ''
+            to_severity_null = ''
 
-            SELECT * from alert_tags
-            WHERE alert_tags.id NOT IN (SELECT DISTINCT alert_excluded.id FROM alert_excluded)
-        """
+        select = """
+            SELECT nr.*
+              FROM notification_rules nr
+             WHERE nr.active = true
+               AND nr.environment = %(environment)s
+               AND (nr.start_time IS NULL OR nr.start_time <= %(time)s)
+               AND (nr.end_time IS NULL OR nr.end_time > %(time)s)
+               AND (nr.days = '{{}}' OR ARRAY[%(day)s] <@ nr.days)
+               AND (nr.resource IS NULL OR nr.resource = %(resource)s)
+               AND (nr.service = '{{}}' OR nr.service <@ %(service)s)
+               AND (nr.event IS NULL OR nr.event = %(event)s)
+               AND EXISTS (
+                    SELECT 1 FROM unnest(nr.triggers) AS tr
+                     WHERE (tr.from_severity = '{{}}' {from_severity_null}OR ARRAY[%(previous_severity)s] <@ tr.from_severity)
+                       AND (tr.to_severity = '{{}}' {to_severity_null}OR ARRAY[%(severity)s] <@ tr.to_severity)
+                       AND {status_match}
+               )
+               AND EXISTS (
+                    SELECT 1 FROM unnest(nr.tags) AS tg
+                     WHERE (tg."all" = '{{}}' OR tg."all" <@ %(tags)s)
+                       AND (tg."any" = '{{}}' OR tg."any" && %(tags)s)
+               )
+               AND NOT EXISTS (
+                    SELECT 1 FROM unnest(nr.excluded_tags) AS ex
+                     WHERE NOT (ex."all" = '{{}}' AND ex."any" = '{{}}')
+                       AND (
+                            (ex."all" = '{{}}' AND %(tags)s && ex."any")
+                            OR (ex."any" = '{{}}' AND %(tags)s @> ex."all")
+                            OR (%(tags)s @> ex."all" AND %(tags)s && ex."any")
+                       )
+               )
+        """.format(
+            from_severity_null=from_severity_null,
+            to_severity_null=to_severity_null,
+            status_match=status_match,
+        )
         if current_app.config['CUSTOMER_VIEWS']:
-            select += ' AND (customer IS NULL OR customer=%(customer)s)'
-        return self._fetchall(select, vars(alert))
+            select += ' AND (nr.customer IS NULL OR nr.customer=%(customer)s)'
+        params = vars(alert) if status is None else {**vars(alert), 'status': status}
+        return self._fetchall(select, params)
+
+    def get_notification_rules_active(self, alert):
+        return self._get_notification_rules_matching(alert)
 
     def get_notification_rule_alerts_count(self, notification_rule: NotificationRule):
         select = """
@@ -1547,42 +1563,7 @@ class Backend(Database):
         return self._fetchall(select, {'time': time})
 
     def get_notification_rules_active_status(self, alert, status):
-        select = """
-            WITH alert_triggers AS (
-                SELECT * from (select *, generate_subscripts(triggers,1) as s
-                FROM notification_rules) as foo
-                WHERE (start_time IS NULL OR start_time <= %(time)s) AND (end_time IS NULL OR end_time > %(time)s)
-                    AND (days='{}' OR ARRAY[%(day)s] <@ days)
-                    AND environment=%(environment)s
-                    AND (
-                        (triggers[s].from_severity='{}' OR ARRAY[%(previous_severity)s] <@ triggers[s].from_severity)
-                        AND (triggers[s].to_severity='{}' OR ARRAY[%(severity)s] <@ triggers[s].to_severity)
-                        AND (ARRAY[%(status)s] <@ triggers[s].status)
-                    )
-                    AND (resource IS NULL OR resource=%(resource)s)
-                    AND (service='{}' OR service <@ %(service)s)
-                    AND (event IS NULL OR event=%(event)s)
-                    AND active=true
-            ), alert_tags AS (
-                SELECT * from (select *, generate_subscripts(tags,1) as t from alert_triggers) as foo
-                WHERE (tags[t].all='{}' OR tags[t].all <@ %(tags)s)
-                    AND (tags[t].any='{}' OR tags[t].any && %(tags)s)
-            ), alert_excluded AS (
-                SELECT id FROM (select * FROM alert_tags, unnest(excluded_tags) as t("e_all","e_any")) as foo
-                WHERE NOT ("e_all"='{}' AND "e_any"='{}')
-                AND (
-                    ("e_all"='{}' AND %(tags)s && "e_any")
-                    OR ("e_any"='{}' AND %(tags)s @> "e_all")
-                    OR (%(tags)s @> "e_all" AND %(tags)s && "e_any")
-                )
-            )
-
-            SELECT * from alert_tags
-            WHERE alert_tags.id NOT IN (SELECT DISTINCT alert_excluded.id FROM alert_excluded)
-        """
-        if current_app.config['CUSTOMER_VIEWS']:
-            select += ' AND (customer IS NULL OR customer=%(customer)s)'
-        return self._fetchall(select, {**vars(alert), 'status': status})
+        return self._get_notification_rules_matching(alert, status)
 
     def create_notification_rule_history(self, update_type: str, notification_rule):
         insert = """
