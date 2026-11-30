@@ -1,7 +1,7 @@
 import re
 import threading
 import time
-from collections import defaultdict, namedtuple
+from collections import defaultdict, deque, namedtuple
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -112,6 +112,7 @@ class Backend(Database):
         with lock:
             conn = self.connect()
 
+            conn.notices = deque()
             with app.open_resource('sql/schema.sql') as f:
                 try:
                     conn.cursor().execute(f.read())
@@ -120,6 +121,14 @@ class Backend(Database):
                     if raise_on_error:
                         raise
                     app.logger.warning(e)
+                finally:
+                    for notice in conn.notices:
+                        message = notice.strip()
+                        if message.startswith('WARNING'):
+                            app.logger.warning(f'Database: {message}')
+                        else:
+                            app.logger.info(f'Database: {message}')
+                    conn.notices = []
 
         register_adapter(dict, Json)
         register_adapter(datetime, self._adapt_datetime)
