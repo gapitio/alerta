@@ -2345,12 +2345,22 @@ class Backend(Database):
         return self._fetchone(select, query.vars).count
 
     def get_user_by_username(self, username):
-        select = """SELECT * FROM users WHERE login=%s OR email=%s"""
-        return self._fetchone(select, (username, username))
+        select = """
+            SELECT * FROM users
+             WHERE lower(login)=lower(%(username)s) OR lower(email)=lower(%(username)s)
+          ORDER BY (login=%(username)s OR email=%(username)s) DESC
+             LIMIT 1
+        """
+        return self._fetchone(select, {'username': username})
 
     def get_user_by_email(self, email):
-        select = """SELECT * FROM users WHERE email=%s"""
-        return self._fetchone(select, (email,))
+        select = """
+            SELECT * FROM users
+             WHERE lower(email)=lower(%(email)s)
+          ORDER BY (email=%(email)s) DESC
+             LIMIT 1
+        """
+        return self._fetchone(select, {'email': email})
 
     def get_user_by_hash(self, hash):
         select = """SELECT * FROM users WHERE hash=%s"""

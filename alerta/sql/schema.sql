@@ -598,6 +598,20 @@ EXCEPTION
     WHEN duplicate_column THEN RAISE NOTICE 'column "phone_number" already exists in users.';
 END$$;
 
+DO $$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS users_lower_login_key ON users (lower(login));
+EXCEPTION
+    WHEN unique_violation THEN RAISE WARNING 'users_lower_login_key not created: users table has logins that differ only by case. Merge or remove the duplicates and restart.';
+END$$;
+
+DO $$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS users_lower_email_key ON users (lower(email));
+EXCEPTION
+    WHEN unique_violation THEN RAISE WARNING 'users_lower_email_key not created: users table has emails that differ only by case. Merge or remove the duplicates and restart.';
+END$$;
+
 CREATE TABLE IF NOT EXISTS notification_sends(
     id TEXT PRIMARY KEY,
     user_name TEXT,
