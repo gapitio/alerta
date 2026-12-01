@@ -70,6 +70,19 @@ def send_sms(message: str, channel: NotificationChannel, receiver: str, fernet: 
     return requests.post(f'{TWILIO_BASE_URL}/{account_sid}/Messages.json', data=data, headers={'Content-Encoding': 'application/json'}, auth=(api_sid, api_token))
 
 
+def send_sms_eagle(message: str, channel: NotificationChannel, receivers: 'list[str]', fernet: Fernet, **kwargs):
+    host = f"{channel.host}/api/v2/messages/sms"
+    headers = {
+        'access-token': fernet.decrypt(channel.api_token.encode()).decode(),
+        'Content-Type': 'application/json'
+    }
+    data = {
+        'to': list(receivers),
+        'text': message,
+    }
+    return requests.post(host, json=data, headers=headers, verify=channel.verify if channel.verify is None or channel.verify.lower() != 'false' else False, timeout=(2, 10))
+
+
 def update_bearer(channel: NotificationChannel, fernet):
     if channel.type == 'my_link':
         now = datetime.now()
@@ -276,6 +289,43 @@ def handle_channel(message: str, channel: NotificationChannel, notification_rule
             LOG.info(f'Successfully Sent message to myLink with response: {response.content}')
             for msg in response.json()['messages']:
                 log_notification(True, message, channel, notification_rule.id, alert, [msg['recipient']], id=msg['messageId'])
+
+    elif notification_type == 'sms_eagle':
+        if len(phone_numbers) == 0:
+            return
+        try:
+            response = send_sms_eagle(message, channel, phone_numbers, fernet)
+            if response.status_code != 200:
+                LOG.error(f'Failed to send SMSeagle message with response: {response.content}')
+                log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error=response.content.decode())
+            else:
+                LOG.info(f'Successfully Sent message to SMSeagle with response: {response.content}')
+                try:
+                    results = response.json()
+                except ValueError:
+                    results = None
+                if not isinstance(results, list):
+                    LOG.error(f'NotificationChannel: Unexpected response from SMSeagle: {response.content}')
+                    log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='Unexpected response from SMSeagle device')
+                    return
+                for number_info in results:
+                    info = number_info if isinstance(number_info, dict) else {}
+                    number = str(info.get('number', 'unknown'))
+                    eagle_id = f'{channel.id} {info["id"]}' if 'id' in info else None
+                    res_message = info.get('message')
+                    if res_message == 'OK':
+                        log_notification(True, message, channel, notification_rule.id, alert, [number], id=eagle_id)
+                    else:
+                        log_notification(False, message, channel, notification_rule.id, alert, [number], id=eagle_id, error=str(res_message or f'Unexpected entry: {number_info}'))
+        except InvalidToken:
+            log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='NotificationChannel: Failed to decrypt authentication keys')
+            LOG.error('NotificationChannel: Failed to decrypt authentication keys. Hint: check that NOTIFICATION_KEY environment variable is set and unchanged since the channel was made')
+        except requests.exceptions.ReadTimeout as e:
+            log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='Unable to confirm response from eagle device')
+            LOG.error(f"NotificationChannel: Response from device timed out. Unable to confirm whether messages has been received by device. {e}")
+        except requests.exceptions.RequestException as e:
+            log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='Unable to connect to host')
+            LOG.error(f"NotificationChannel: Failed to send sms. {e}")
 
 
 def handle_test(channel: NotificationChannel, info: NotificationRule, config):

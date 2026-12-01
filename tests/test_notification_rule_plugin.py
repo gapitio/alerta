@@ -2,6 +2,9 @@ import json
 import os
 import unittest
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock, patch
+
+import requests
 
 from alerta.app import create_app, db, plugins
 from alerta.models.key import ApiKey
@@ -214,3 +217,175 @@ class ChannelNotificationTestCase(unittest.TestCase):
             map(get_history_id, history)
         )
         self.assertTrue(history[0]['sent'])
+
+    def create_sms_eagle_rule(self, receivers: 'list[str]') -> str:
+        channel = {
+            'id': 'sms_eagle',
+            'sender': 'sender',
+            'type': 'sms_eagle',
+            'apiToken': 'eagle_token',
+            'host': 'https://smseagle.example.com',
+            'verify': 'false',
+        }
+        notification_rule = {
+            'environment': 'Production',
+            'channelId': 'sms_eagle',
+            'service': ['Core'],
+            'receivers': receivers,
+        }
+        self.create_api_obj('/notificationchannels', channel, self.headers)
+        return self.create_api_obj('/notificationrules', notification_rule, self.headers)['id']
+
+    def wait_for_history(self, count: int) -> 'list[dict]':
+        deadline = datetime.now(UTC) + timedelta(seconds=5)
+        history = self.get_api_obj('/notificationhistory', self.headers)['notificationHistory']
+        while len(history) < count:
+            self.assertLess(datetime.now(UTC), deadline, f'Expected {count} notification history entries within 5 seconds, got {len(history)}')
+            history = self.get_api_obj('/notificationhistory', self.headers)['notificationHistory']
+        return history
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sms_eagle_channel(self, mock_post):
+        mock_post.return_value = MagicMock(
+            status_code=200,
+            content=b'[]',
+            json=lambda: [
+                {'message': 'OK', 'number': '4711111111', 'id': 101},
+                {'message': 'Invalid number', 'number': '4722222222', 'id': 102},
+            ],
+        )
+        notification_rule_id = self.create_sms_eagle_rule(['4711111111', '4722222222'])
+
+        alert_id = self.create_api_obj('/alert', self.prod_alert, self.headers)['id']
+        history = self.wait_for_history(2)
+
+        mock_post.assert_called_once()
+        args, kwargs = mock_post.call_args
+        self.assertEqual(args[0], 'https://smseagle.example.com/api/v2/messages/sms')
+        self.assertEqual(kwargs['headers']['access-token'], 'eagle_token')
+        self.assertCountEqual(kwargs['json']['to'], ['4711111111', '4722222222'])
+        self.assertIn('node404', kwargs['json']['text'])
+        self.assertFalse(kwargs['verify'])
+
+        for entry in history:
+            self.assertEqual(entry['rule'], notification_rule_id)
+            self.assertEqual(entry['alert'], alert_id)
+        by_receiver = {entry['receiver']: entry for entry in history}
+        self.assertTrue(by_receiver['4711111111']['sent'])
+        self.assertEqual(by_receiver['4711111111']['id'], 'sms_eagle 101')
+        self.assertFalse(by_receiver['4722222222']['sent'])
+        self.assertEqual(by_receiver['4722222222']['id'], 'sms_eagle 102')
+        self.assertEqual(by_receiver['4722222222']['error'], 'Invalid number')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sms_eagle_channel_error_response(self, mock_post):
+        mock_post.return_value = MagicMock(status_code=401, content=b'{"error": "Unauthorized"}')
+        notification_rule_id = self.create_sms_eagle_rule(['4711111111'])
+
+        alert_id = self.create_api_obj('/alert', self.prod_alert, self.headers)['id']
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]['rule'], notification_rule_id)
+        self.assertEqual(history[0]['alert'], alert_id)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['receiver'], '4711111111')
+        self.assertEqual(history[0]['error'], '{"error": "Unauthorized"}')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sms_eagle_channel_connect_timeout(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ConnectTimeout('timed out')
+        notification_rule_id = self.create_sms_eagle_rule(['4711111111'])
+
+        alert_id = self.create_api_obj('/alert', self.prod_alert, self.headers)['id']
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]['rule'], notification_rule_id)
+        self.assertEqual(history[0]['alert'], alert_id)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unable to connect to host')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sms_eagle_channel_read_timeout(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ReadTimeout('read timed out')
+        self.create_sms_eagle_rule(['4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unable to confirm response from eagle device')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sms_eagle_channel_invalid_host(self, mock_post):
+        mock_post.side_effect = requests.exceptions.MissingSchema('No scheme supplied')
+        self.create_sms_eagle_rule(['4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unable to connect to host')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sms_eagle_channel_non_json_response(self, mock_post):
+        response = MagicMock(status_code=200, content=b'<html>Login</html>')
+        response.json.side_effect = requests.exceptions.JSONDecodeError('Expecting value', '<html>Login</html>', 0)
+        mock_post.return_value = response
+        self.create_sms_eagle_rule(['4711111111', '4722222222'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertCountEqual(history[0]['receiver'].split(','), ['4711111111', '4722222222'])
+        self.assertEqual(history[0]['error'], 'Unexpected response from SMSeagle device')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sms_eagle_channel_object_response(self, mock_post):
+        mock_post.return_value = MagicMock(status_code=200, content=b'{"status": "ok"}', json=lambda: {'status': 'ok'})
+        self.create_sms_eagle_rule(['4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unexpected response from SMSeagle device')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sms_eagle_channel_entries_missing_fields(self, mock_post):
+        mock_post.return_value = MagicMock(
+            status_code=200,
+            content=b'[]',
+            json=lambda: [
+                {'message': 'Invalid number', 'number': '4722222222'},
+                {'number': '4733333333', 'id': 103},
+                'garbage',
+            ],
+        )
+        self.create_sms_eagle_rule(['4722222222', '4733333333'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(3)
+
+        self.assertEqual(len(history), 3)
+        by_receiver = {entry['receiver']: entry for entry in history}
+
+        no_id = by_receiver['4722222222']
+        self.assertFalse(no_id['sent'])
+        self.assertEqual(no_id['error'], 'Invalid number')
+        self.assertTrue(no_id['id'])
+
+        no_message = by_receiver['4733333333']
+        self.assertFalse(no_message['sent'])
+        self.assertEqual(no_message['id'], 'sms_eagle 103')
+        self.assertIn('Unexpected entry', no_message['error'])
+
+        not_a_dict = by_receiver['unknown']
+        self.assertFalse(not_a_dict['sent'])
+        self.assertEqual(not_a_dict['error'], 'Unexpected entry: garbage')
