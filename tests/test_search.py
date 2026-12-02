@@ -120,8 +120,8 @@ class SearchTestCase(unittest.TestCase):
             query = qb.alerts.from_params(search_params)
 
         if self.app.config['DATABASE_URL'].startswith('postgres'):
-            self.assertIn('AND attributes @> %(attr_country_code)s', query.where)
-            self.assertEqual(query.vars, {'attr_country_code': {'country_code': 'US'}})
+            self.assertIn('AND attributes @> %(attr_0)s', query.where)
+            self.assertEqual(query.vars, {'attr_0_key': 'country_code', 'attr_0': {'country_code': 'US'}})
         else:
             self.assertEqual(query.where, {'attributes.country_code': 'US'})
 
@@ -771,3 +771,92 @@ class QueryParserTestCase(unittest.TestCase):
         self.assertEqual(self._search(q='(foo OR bar) AND baz'), 2)
         self.assertEqual(self._search(q='status:(open OR ack)'), 2)
         self.assertEqual(self._search(q='text:(full text search)'), 1)
+
+
+class AttributeFilterTestCase(unittest.TestCase):
+
+    def setUp(self):
+
+        test_config = {
+            'TESTING': True,
+            'AUTH_REQUIRED': False,
+        }
+        self.app = create_app(test_config)
+        self.client = self.app.test_client()
+
+        attributes = [
+            {'usage': '50%', 'name': 'foo_bar', 'host': 'a.b', 'note': 'a!b', "owner's": 'ops'},
+            {'usage': '500', 'name': 'fooXbar', 'host': 'axb', 'note': 'ab'},
+            {'usage': '5x0', 'name': 'foo-bar', 'host': 'c', 'note': 'xyz'},
+        ]
+        for i, attrs in enumerate(attributes):
+            alert = {
+                'resource': f'attr{i}',
+                'event': 'attr_test',
+                'environment': 'Production',
+                'severity': 'major',
+                'service': ['Network'],
+                'attributes': attrs,
+            }
+            response = self.client.post('/alert', json=alert, content_type='application/json')
+            self.assertEqual(response.status_code, 201)
+
+    def tearDown(self):
+        db.destroy()
+
+    def _resources(self, params):
+        response = self.client.get('/alerts', query_string=MultiDict(params))
+        self.assertEqual(response.status_code, 200, response.data)
+        data = json.loads(response.data.decode('utf-8'))
+        return sorted(a['resource'] for a in data['alerts'])
+
+    def test_attribute_key_is_bound_not_interpolated(self):
+        if not self.app.config['DATABASE_URL'].startswith('postgres'):
+            self.skipTest('postgres only')
+        key = "x') OR 1=1 --"
+        with self.app.test_request_context():
+            query = qb.alerts.from_params(MultiDict([(f'attributes.{key}', '~a')]))
+        self.assertNotIn(key, query.where)
+        self.assertIn('"attributes"::jsonb ->> %(attr_0_key)s ILIKE %(attr_0)s', query.where)
+        self.assertEqual(query.vars['attr_0_key'], key)
+
+    def test_multiple_attribute_filters_use_distinct_vars(self):
+        if not self.app.config['DATABASE_URL'].startswith('postgres'):
+            self.skipTest('postgres only')
+        with self.app.test_request_context():
+            query = qb.alerts.from_params(MultiDict([
+                ('attributes.a', 'x'), ('attributes.b', 'y'), ('attributes.c', '~z'), ('attributes.d', 'w'),
+            ]))
+        self.assertEqual(query.vars['attr_0'], {'a': 'x'})
+        self.assertEqual(query.vars['attr_1'], {'b': 'y'})
+        self.assertEqual(query.vars['attr_2_key'], 'c')
+        self.assertEqual(query.vars['attr_2'], '%z%')
+        self.assertEqual(query.vars['attr_3'], {'d': 'w'})
+
+    def test_injection_in_attribute_key(self):
+        self.assertEqual(self._resources([("attributes.x') OR 1=1 --", '~a')]), [])
+        self.assertEqual(self._resources([("attributes.x') OR 1=1 --", '~!a')]), [])
+        self.assertEqual(self._resources([("attributes.x') OR 1=1 --", 'a'), ("attributes.x') OR 1=1 --", 'b')]), [])
+
+    def test_special_characters_in_attribute_key(self):
+        self.assertEqual(self._resources([("attributes.owner's", '~ops')]), ['attr0'])
+        self.assertEqual(self._resources([("attributes.owner's", 'ops')]), ['attr0'])
+        self.assertEqual(self._resources([('attributes.50%', '~a')]), [])
+        self.assertEqual(self._resources([('attributes.a)s', '~a')]), [])
+
+    def test_like_wildcards_matched_literally(self):
+        self.assertEqual(self._resources([('attributes.usage', '~50%')]), ['attr0'])
+        self.assertEqual(self._resources([('attributes.name', '~foo_bar')]), ['attr0'])
+        self.assertEqual(self._resources([('attributes.usage', '~!50%')]), ['attr1', 'attr2'])
+        self.assertEqual(self._resources([('attributes.name', '~!foo_bar')]), ['attr1', 'attr2'])
+
+    def test_regex_characters_matched_literally_in_lists(self):
+        self.assertEqual(self._resources([('attributes.host', '~a.b'), ('attributes.host', '~zzz')]), ['attr0'])
+        self.assertEqual(self._resources([('attributes.host', '!a.b'), ('attributes.host', '!zzz')]), ['attr1', 'attr2'])
+
+    def test_bang_inside_value_is_not_negation(self):
+        self.assertEqual(self._resources([('attributes.note', 'a!b'), ('attributes.note', 'zzz')]), ['attr0'])
+
+    def test_multiple_attribute_filters_combined(self):
+        self.assertEqual(self._resources([('attributes.usage', '~50'), ('attributes.name', '~!foo_bar')]), ['attr1'])
+        self.assertEqual(self._resources([('attributes.host', 'c'), ('attributes.note', 'xyz')]), ['attr2'])

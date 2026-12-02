@@ -1,3 +1,4 @@
+import re
 from collections import namedtuple
 from typing import Any, Dict  # noqa
 
@@ -11,6 +12,12 @@ from alerta.models.key import ApiKeyStatus
 from alerta.utils.format import DateTime
 
 from .queryparser import QueryParser
+
+
+def escape_like(value: str) -> str:
+    """Escape LIKE/ILIKE wildcards so the value is matched literally."""
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
 
 Query = namedtuple('Query', ['where', 'vars', 'sort', 'group'])
 Query.__new__.__defaults__ = ('1=1', {}, '(select 1)', 'status')  # type: ignore
@@ -91,30 +98,36 @@ class QueryBuilder:
                     query.append('AND NOT {} && %({})s'.format(column[1::], column))
                     qvars[column] = values[1]
             elif field.startswith('attributes.'):
-                column = field.replace('attributes.', '')
+                attr_key = field.replace('attributes.', '')
+                n = 0
+                while f'attr_{n}_key' in qvars:
+                    n += 1
+                attr_value = f'"attributes"::jsonb ->> %(attr_{n}_key)s'
                 value = value[0] if len(value) == 1 else value
+                qvars[f'attr_{n}_key'] = attr_key
+                if type(value) is not list and not value.startswith('~'):
+                    query.append(f'AND attributes @> %(attr_{n})s')
+                    qvars[f'attr_{n}'] = {attr_key: value}
+                    continue
                 if type(value) is list and len(value) > 1:
                     values = [[], []]
                     for v in value:
-                        if '!' in v[::1]:
+                        if v.startswith('!') or v.startswith('~!'):
                             values[1].append(v[2::] if v.startswith('~!') else v[1::])
                         else:
                             values[0].append(v[1::] if v.startswith('~') else v)
                     if len(values[0]):
-                        query.append(f'AND "attributes"::jsonb ->> \'{column}\' ~* (%(attr_regex_{column})s)')
-                        qvars['attr_regex_' + column] = '|'.join([v.lstrip('~') for v in values[0]])
+                        query.append(f'AND {attr_value} ~* (%(attr_{n}_regex)s)')
+                        qvars[f'attr_{n}_regex'] = '|'.join([re.escape(v) for v in values[0]])
                     if len(values[1]):
-                        query.append(f'AND "attributes"::jsonb ->> \'{column}\' !~* (%(attr_not_regex_{column})s)')
-                        qvars['attr_not_regex_' + column] = '|'.join([v.lstrip('~!') for v in values[1]])
+                        query.append(f'AND {attr_value} !~* (%(attr_{n}_not_regex)s)')
+                        qvars[f'attr_{n}_not_regex'] = '|'.join([re.escape(v) for v in values[1]])
                 elif value.startswith('~!'):
-                    query.append(f'AND "attributes"::jsonb ->> \'{column}\' NOT ILIKE %(attr_{column})s')
-                    qvars['attr_' + column] = '%' + value[2:] + '%'
-                elif value.startswith('~'):
-                    query.append(f'AND "attributes"::jsonb ->> \'{column}\' ILIKE %(attr_{column})s')
-                    qvars['attr_' + column] = '%' + value[1:] + '%'
+                    query.append(f'AND {attr_value} NOT ILIKE %(attr_{n})s')
+                    qvars[f'attr_{n}'] = '%' + escape_like(value[2:]) + '%'
                 else:
-                    query.append(f'AND attributes @> %(attr_{column})s')
-                    qvars['attr_' + column] = {column: value}
+                    query.append(f'AND {attr_value} ILIKE %(attr_{n})s')
+                    qvars[f'attr_{n}'] = '%' + escape_like(value[1:]) + '%'
             elif len(value) == 1:
                 value = value[0] if not field.endswith('!') else f'!{value[0]}' if not value[0].startswith('~') else f'{value[0][:1]}!{value[0][1:]}'
                 if value.startswith('>'):
