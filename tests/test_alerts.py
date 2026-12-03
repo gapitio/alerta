@@ -775,6 +775,28 @@ class AlertsTestCase(unittest.TestCase):
         data = json.loads(response.data.decode('utf-8'))
         self.assertEqual(sorted(data['alert']['attributes']), sorted({'ip': '10.0.0.1'}))
 
+    def test_list_attributes(self):
+
+        # no alerts, no attributes
+        response = self.client.get('/alerts/attributes')
+        self.assertEqual(response.status_code, 200)
+        data = json.loads(response.data.decode('utf-8'))
+        self.assertEqual(data['attributes'], [])
+        self.assertEqual(data['total'], 0)
+
+        # keys are de-duplicated across alerts and sorted
+        response = self.client.post('/alert', data=json.dumps(self.fatal_alert), headers=self.headers)
+        self.assertEqual(response.status_code, 201)
+        response = self.client.post('/alert', data=json.dumps(
+            {**self.ok2_alert, 'attributes': {'foo': 'x', 'quux': 1}}), headers=self.headers)
+        self.assertEqual(response.status_code, 201)
+
+        response = self.client.get('/alerts/attributes')
+        self.assertEqual(response.status_code, 200)
+        data = json.loads(response.data.decode('utf-8'))
+        self.assertEqual(data['attributes'], ['bar', 'baz', 'foo', 'ip', 'quux'])
+        self.assertEqual(data['total'], 5)
+
     def test_history_limit(self):
 
         # create alert (history change is dropped because length > limit)

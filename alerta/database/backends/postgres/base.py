@@ -726,6 +726,21 @@ class Backend(Database):
         ]
         return history
 
+    def get_alerts_attributes(self, customer: 'list[str]' = None):
+        # Get all unique attributes from the last 1000 alerts for the given customer(s)
+        # This assumes that the 1000 alerts are representative of the attributes in use.
+        select = """
+            SELECT DISTINCT jsonb_object_keys(attributes) AS attribute
+            FROM (
+                SELECT attributes, receive_time FROM alerts
+                WHERE %(customer)s IS NULL OR customer=ANY(%(customer)s)
+                ORDER BY receive_time DESC
+                LIMIT 1000
+            ) AS recent_alerts
+            ORDER BY attribute
+        """
+        return [attr.attribute for attr in self._fetchall(select, {'customer': customer}, 'ALL')]
+
     def get_history(self, query=None, page=None, page_size=None):
         query = query or Query()
         if 'id' in query.vars:

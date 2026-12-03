@@ -312,6 +312,55 @@ class CustomersTestCase(unittest.TestCase):
         response = self.client.delete('/blackout/' + blackout_id, headers=self.admin_headers)
         self.assertEqual(response.status_code, 200)
 
+    def test_list_attributes(self):
+
+        # create a read-write API key for each customer
+        customer_headers = {}
+        for customer in ['Foo Corp', 'Bar Corp']:
+            payload = {
+                'user': 'admin@alerta.io',
+                'scopes': ['read', 'write'],
+                'text': '',
+                'customer': customer
+            }
+            response = self.client.post('/key', data=json.dumps(payload),
+                                        content_type='application/json', headers=self.admin_headers)
+            self.assertEqual(response.status_code, 201, response.data)
+            data = json.loads(response.data.decode('utf-8'))
+            customer_headers[customer] = {
+                'Authorization': f"Key {data['key']}",
+                'Content-type': 'application/json'
+            }
+
+        # each customer sends an alert with its own attributes
+        response = self.client.post('/alert', data=json.dumps(
+            {**self.foo_alert, 'attributes': {'shared': 1, 'fooOnly': 2}}), headers=customer_headers['Foo Corp'])
+        self.assertEqual(response.status_code, 201, response.data)
+        response = self.client.post('/alert', data=json.dumps(
+            {**self.bar_alert, 'attributes': {'shared': 3, 'barOnly': 4}}), headers=customer_headers['Bar Corp'])
+        self.assertEqual(response.status_code, 201, response.data)
+
+        # customers only see attribute keys from their own alerts
+        response = self.client.get('/alerts/attributes', headers=customer_headers['Foo Corp'])
+        self.assertEqual(response.status_code, 200)
+        data = json.loads(response.data.decode('utf-8'))
+        self.assertNotIn('barOnly', data['attributes'])
+        self.assertIn('fooOnly', data['attributes'])
+        self.assertIn('shared', data['attributes'])
+
+        response = self.client.get('/alerts/attributes', headers=customer_headers['Bar Corp'])
+        self.assertEqual(response.status_code, 200)
+        data = json.loads(response.data.decode('utf-8'))
+        self.assertNotIn('fooOnly', data['attributes'])
+        self.assertIn('barOnly', data['attributes'])
+
+        # admin sees attribute keys from all customers
+        response = self.client.get('/alerts/attributes', headers=self.admin_headers)
+        self.assertEqual(response.status_code, 200)
+        data = json.loads(response.data.decode('utf-8'))
+        self.assertIn('fooOnly', data['attributes'])
+        self.assertIn('barOnly', data['attributes'])
+
     def test_assign_customer(self):
 
         with self.app.test_request_context('/'):
