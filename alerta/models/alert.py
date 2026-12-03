@@ -852,6 +852,10 @@ class Alert:
         return Note.delete_by_id(note_id)
 
     @staticmethod
+    def get_attributes(customer: 'list[str]' = None):
+        return db.get_alerts_attributes(customer)
+
+    @staticmethod
     def housekeeping() -> Tuple[List['Alert'], List['Alert'], List['Alert']]:
         return (
             [Alert.from_db(alert) for alert in db.get_unshelve()],

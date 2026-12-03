@@ -488,6 +488,20 @@ def update_attributes(alert_id):
         raise ApiError('failed to update attributes', 500)
 
 
+# list all known attributes
+@api.route('/alerts/attributes', methods=['OPTIONS', 'GET'])
+@cross_origin()
+@permission(Scope.read_alerts)
+@timer(gets_timer)
+@jsonp
+def list_attributes():
+    attributes = Alert.get_attributes(g.customers or None)
+    total = len(attributes)
+    if total == 0:
+        return jsonify(status='ok', message='not found', attributes=[], total=0)
+    return jsonify(status='ok', attributes=attributes, total=total)
+
+
 # delete
 @api.route('/alert/<alert_id>', methods=['OPTIONS', 'DELETE'])
 @cross_origin()
