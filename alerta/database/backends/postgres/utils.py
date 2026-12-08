@@ -61,42 +61,60 @@ class QueryBuilder:
 
     @staticmethod
     def filter_query(params, valid_params, query, qvars):
+        merged = set()
         for field in params.keys():
-            if field.replace('!', '').split('.')[0] in EXCLUDE_FROM_QUERY:  # eg. "attributes.foo!=bar" => 'attributes'
+            stripped_field, *_ = field.replace('!', '').split('.')
+            if stripped_field in EXCLUDE_FROM_QUERY:  # eg. "attributes.foo!=bar" => 'attributes'
                 continue
             valid_filter_params = [k for k, v in valid_params.items() if v[0]]
-            if field.replace('!', '').split('.')[0] not in valid_filter_params:
+            if stripped_field not in valid_filter_params or ('.' in field and not field.startswith('attributes.')):
                 raise ApiError(f'Invalid filter parameter: {field}', 400)
-            column, _, _ = valid_params[field.replace('!', '').split('.')[0]]
+            column, _, _ = valid_params[stripped_field]
             value = params.getlist(field)
-            if field in ['tag', 'customTags', 'taga', 'tago']:
+            i = 0
+            var_name = stripped_field
+            while var_name in qvars or f"not_{var_name}" in qvars:
+                var_name = f"{stripped_field}_{i}"
+                i += 1
+            if stripped_field in ['tag', 'customTags', 'taga', 'tago']:
+                if stripped_field in merged:
+                    continue
+                merged.add(stripped_field)
                 values = [[], []]
-                for v in value:
-                    if v.startswith('!'):
-                        values[1].append(v[1::])
-                    else:
-                        values[0].append(v)
-                var_name = column if column not in qvars else column + '_1'
+                for key in params.keys():
+                    if key.replace('!', '') != stripped_field:
+                        continue
+                    for v in params.getlist(key):
+                        if key.endswith('!'):
+                            values[1].append(v[1::] if v.startswith('!') else v)
+                        elif v.startswith('!'):
+                            values[1].append(v[1::])
+                        else:
+                            values[0].append(v)
                 if len(values[0]):
                     query.append('AND {} @> %({})s'.format(column, var_name))
                     qvars[var_name] = values[0]
                 if len(values[1]):
-                    query.append('AND NOT {} @> %({})s'.format(column, var_name))
+                    var_name = f"not_{var_name}"
+                    query.append("AND NOT COALESCE({}, '{{}}') @> %({})s".format(column, var_name))
                     qvars[var_name] = values[1]
-            elif field in ['service', 'tags', 'roles', 'scopes', 'role', 'scope', 'users', 'usersEmails']:
+            elif stripped_field in ['service', 'tags', 'roles', 'scopes', 'role', 'scope', 'users', 'usersEmails']:
                 values = [[], []]
-                for v in value:
-                    if v.startswith('!'):
-                        values[1 * v.startswith('!')].append(v[1::])
-                    else:
-                        values[0].append(v)
+                if field.endswith('!'):
+                    values[1] = [v if not v.startswith('!') else v[1::] for v in value]
+                else:
+                    for v in value:
+                        if v.startswith('!'):
+                            values[1].append(v[1::])
+                        else:
+                            values[0].append(v)
                 if len(values[0]):
-                    query.append('AND {0} && %({0})s'.format(column))
-                    qvars[column] = values[0]
+                    query.append('AND {} && %({})s'.format(column, var_name))
+                    qvars[var_name] = values[0]
                 if len(values[1]):
-                    column = f'!{column}'
-                    query.append('AND NOT {} && %({})s'.format(column[1::], column))
-                    qvars[column] = values[1]
+                    var_name = f"not_{var_name}"
+                    query.append("AND NOT COALESCE({}, '{{}}') && %({})s".format(column, var_name))
+                    qvars[var_name] = values[1]
             elif field.startswith('attributes.'):
                 attr_key = field.replace('attributes.', '')
                 n = 0
