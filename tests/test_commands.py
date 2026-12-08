@@ -24,6 +24,18 @@ class CommandsTestCase(unittest.TestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertIn('me@work.com', result.output.strip())
 
+    def test_key_cmd_system_user(self):
+
+        result = self.runner.invoke(key_cmd, ['--username', 'alerta:system'])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertTrue(result.output.strip())
+
+    def test_key_cmd_non_admin(self):
+
+        result = self.runner.invoke(key_cmd, ['--username', 'nobody'])
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn('not an admin', result.output)
+
     def test_keys_cmd(self):
 
         result = self.runner.invoke(keys_cmd)

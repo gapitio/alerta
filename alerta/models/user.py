@@ -13,6 +13,12 @@ from alerta.utils.response import absolute_url
 
 JSON = Dict[str, Any]
 
+SYSTEM_USER = 'alerta:system'
+
+
+def is_reserved_login(login: Optional[str]) -> bool:
+    return bool(login) and login.lower() == SYSTEM_USER
+
 
 class UserStatus(StrEnum):
 
@@ -43,6 +49,8 @@ class User:
     def __init__(self, name: str, login: str, password: str, email: str, roles: List[str], text: str, **kwargs) -> None:
         if not login:
             raise ValueError('Missing mandatory value for "login"')
+        if is_reserved_login(login):
+            raise ValueError(f'Login "{login}" is reserved')
 
         self.id = kwargs.get('id') or str(uuid4())
         self.name = name or ''
@@ -203,6 +211,8 @@ class User:
         return db.update_last_login(self.id)
 
     def update(self, **kwargs) -> 'User':
+        if is_reserved_login(kwargs.get('login')):
+            raise ValueError(f"Login \"{kwargs['login']}\" is reserved")
         if kwargs.get('email', None) is not None:
             if '@' not in kwargs['email']:
                 raise ValueError(f"Value for \"email\" not valid: {kwargs['email']}")

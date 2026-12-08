@@ -10,7 +10,7 @@ from alerta.app import config, create_app, db, key_helper, qb
 from alerta.auth.utils import generate_password_hash
 from alerta.models.enums import Scope
 from alerta.models.key import ApiKey
-from alerta.models.user import User
+from alerta.models.user import SYSTEM_USER, User
 from alerta.version import __version__
 
 
@@ -43,7 +43,7 @@ def cli(ctx):
 
 
 @cli.command('key', short_help='Create an admin API key')
-@click.option('--username', '-u', help='Admin user')
+@click.option('--username', '-u', help=f'Admin user, or {SYSTEM_USER} for a key owned by the application')
 @click.option('--key', '-K', 'want_key', help='API key (default=random string)')
 @click.option('--scope', 'scopes', multiple=True, help='List of permissions eg. admin:keys, write:alerts')
 @click.option('--duration', metavar='SECONDS', type=int, help='Duration API key is valid')
@@ -56,7 +56,7 @@ def key(username, want_key, scopes, duration, text, customer, all, force):
     """
     Create an admin API key.
     """
-    if username and username not in current_app.config['ADMIN_USERS']:
+    if username and username != SYSTEM_USER and username not in current_app.config['ADMIN_USERS']:
         raise click.UsageError(f'User {username} not an admin')
 
     if all and want_key:
