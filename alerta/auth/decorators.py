@@ -107,7 +107,7 @@ def permission(scope=None):
                             user = User(name=username, login=username, password='', email='', roles=roles, text='Proxy user')
                             user = user.create()
                         except Exception as e:
-                            ApiError(str(e), 500)
+                            raise ApiError(str(e), 500)
                     else:
                         raise ApiError('user auto-signup is disabled', 403)
 

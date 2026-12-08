@@ -91,7 +91,7 @@ def saml_response_from_idp():
         try:
             user = user.create()
         except Exception as e:
-            ApiError(str(e), 500)
+            raise ApiError(str(e), 500)
 
     if user.status != 'active':
         raise ApiError(f'User {email} is not active', 403)
