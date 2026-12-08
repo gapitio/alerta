@@ -521,8 +521,8 @@ class SearchTestCase(unittest.TestCase):
             query = qb.perms.from_params(search_params)  # noqa
 
         if self.app.config['DATABASE_URL'].startswith('postgres'):
-            self.assertEqual(query.where, '1=1\nAND scopes && %(scopes)s')
-            self.assertEqual(query.vars, {'scopes': ['read']})
+            self.assertEqual(query.where, '1=1\nAND scopes && %(scope)s')
+            self.assertEqual(query.vars, {'scope': ['read']})
             self.assertEqual(query.sort, 'match ASC')
         else:
             self.assertEqual(query.where, {'scopes': 'read'})
@@ -860,3 +860,250 @@ class AttributeFilterTestCase(unittest.TestCase):
     def test_multiple_attribute_filters_combined(self):
         self.assertEqual(self._resources([('attributes.usage', '~50'), ('attributes.name', '~!foo_bar')]), ['attr1'])
         self.assertEqual(self._resources([('attributes.host', 'c'), ('attributes.note', 'xyz')]), ['attr2'])
+
+
+class AlertFilterTestCase(unittest.TestCase):
+
+    def setUp(self):
+
+        test_config = {
+            'TESTING': True,
+            'AUTH_REQUIRED': False,
+        }
+
+        self.app = create_app(test_config)
+        self.client = self.app.test_client()
+
+        alerts = [
+            {
+                'resource': 'network01',
+                'event': 'node_marginal',
+                'environment': 'Production',
+                'severity': 'critical',
+                'service': ['Network', 'Core', 'StringA'],
+                'group': 'Network',
+                'value': '100',
+                'text': 'panic: this is a foo alert',
+                'tags': ['a', 'bb'],
+                'origin': 'alpha',
+            },
+            {
+                'resource': 'network02',
+                'event': 'node_down',
+                'environment': 'Production',
+                'severity': 'critical',
+                'service': ['Network', 'Core', 'StringB', 'Shared'],
+                'group': 'Network',
+                'value': '200',
+                'text': 'Kernel Panic: this is a bar test alert',
+                'tags': ['a', 'ccc'],
+                'origin': 'bravo',
+            },
+
+            {
+                'resource': 'server01',
+                'event': 'server_down',
+                'environment': 'Production',
+                'severity': 'critical',
+                'service': ['Server', 'Core'],
+                'group': 'Network',
+                'value': '200',
+                'text': 'Kernel Panic: this is a bar test alert',
+                'tags': ['bb', 'ccc', 'dddd'],
+                'origin': 'bravo',
+            },
+
+        ]
+        self.ids = {}
+        for alert in alerts:
+            response = self.client.post('/alert', json=alert, content_type='application/json')
+            self.assertEqual(response.status_code, 201)
+            self.ids[alert['resource']] = json.loads(response.data.decode('utf-8'))['id']
+
+    def tearDown(self):
+        db.destroy()
+
+    def _search(self, params):
+        response = self.client.get('/alerts', query_string=MultiDict(params))
+        self.assertEqual(response.status_code, 200, response.data)
+        data = json.loads(response.data.decode('utf-8'))
+        return sorted(a['resource'] for a in data['alerts'])
+
+    def test_service_filter(self):
+
+        search_result = self._search(MultiDict([
+            ('service', 'Network'),
+            ('service', 'Server'),
+        ]))
+        self.assertEqual(sorted(search_result), sorted(['network01', 'network02', 'server01']))
+
+        search_result = self._search(MultiDict([
+            ('service', 'Network'),
+            ('service', '!Shared'),
+        ]))
+        self.assertEqual(search_result, ['network01'])
+
+        search_result = self._search(MultiDict([
+            ('service', 'Network'),
+            ('service!', 'StringB'),
+        ]))
+        self.assertEqual(search_result, ['network01'])
+
+        search_result = self._search(MultiDict([
+            ('service!', 'StringA'),
+            ('service', '!StringB'),
+        ]))
+        self.assertEqual(search_result, ['server01'])
+
+        search_result = self._search(MultiDict([
+            ('service!', 'StringA'),
+            ('service!', 'StringB'),
+        ]))
+        self.assertEqual(search_result, ['server01'])
+
+        search_result = self._search(MultiDict([
+            ('service', '!StringA'),
+            ('service', '!StringB'),
+        ]))
+        self.assertEqual(search_result, ['server01'])
+
+    def test_tag_filter(self):
+
+        # There is "or" between tags, "and" between tag and tags, "and" between tag
+        search_result = self._search(MultiDict([
+            ('tag', 'a'),
+            ('tags', 'ccc'),
+            ('tags', 'bb'),
+        ]))
+        self.assertEqual(sorted(search_result), sorted(['network01', 'network02']))
+
+        # There is "and" between tag
+        search_result = self._search(MultiDict([
+            ('tag', 'a'),
+            ('tag', 'ccc'),
+        ]))
+        self.assertEqual(sorted(search_result), sorted(['network02']))
+
+        # There is "or" between tags
+        search_result = self._search(MultiDict([
+            ('tags', 'a'),
+            ('tags', 'bb'),
+        ]))
+        self.assertEqual(sorted(search_result), sorted(['network01', 'network02', 'server01']))
+
+        search_result = self._search(MultiDict([
+            ('tag', 'a'),
+            ('tag!', 'ccc'),
+        ]))
+        self.assertEqual(search_result, ['network01'])
+
+        search_result = self._search(MultiDict([
+            ('tag', 'a'),
+            ('tag', '!ccc'),
+        ]))
+        self.assertEqual(search_result, ['network01'])
+
+        search_result = self._search(MultiDict([
+            ('tag', 'a'),
+            ('tag', '!ccc'),
+            ('tag', '!dddd'),
+        ]))
+        self.assertEqual(search_result, ['network01', 'network02'])
+
+        # "tag!=x" and "tag=!x" are combined into one exclude: "not all of"
+        search_result = self._search(MultiDict([
+            ('tag!', 'a'),
+            ('tag', '!ccc'),
+        ]))
+        self.assertEqual(search_result, ['network01', 'server01'])
+
+        search_result = self._search(MultiDict([
+            ('tag!', 'a'),
+            ('tag!', 'ccc'),
+        ]))
+        self.assertEqual(search_result, ['network01', 'server01'])
+
+        search_result = self._search(MultiDict([
+            ('tag', '!a'),
+            ('tag', '!ccc'),
+        ]))
+        self.assertEqual(sorted(search_result), sorted(['network01', 'server01']))
+
+    def test_tag_and_tags_combined_in_either_order(self):
+        # "tag" (contains all) and "tags" (contains any) both filter the tags column
+        expected = ['network01', 'server01']
+        self.assertEqual(self._search([('tag', 'bb'), ('tags', 'a'), ('tags', 'dddd')]), expected)
+        self.assertEqual(self._search([('tags', 'a'), ('tags', 'dddd'), ('tag', 'bb')]), expected)
+
+    def test_tags_exclude(self):
+        self.assertEqual(self._search([('tags', '!a')]), ['server01'])
+        self.assertEqual(self._search([('tags!', 'a')]), ['server01'])
+        # "tags" excludes are "has none of"
+        self.assertEqual(self._search([('tags', '!a'), ('tags', '!bb')]), [])
+        self.assertEqual(self._search([('tags', 'ccc'), ('tags', '!dddd')]), ['network02'])
+
+    def test_tag_exclude_alone(self):
+        self.assertEqual(self._search([('tag', '!a')]), ['server01'])
+        self.assertEqual(self._search([('tag!', 'a')]), ['server01'])
+        self.assertEqual(self._search([('tag!', 'zzz')]), ['network01', 'network02', 'server01'])
+
+    def test_custom_tags_filter(self):
+        for resource, tags in [('network01', ['x', 'y']), ('network02', ['x']), ('server01', ['y'])]:
+            response = self.client.put(f'/alert/{self.ids[resource]}/tag', json={'tags': tags})
+            self.assertEqual(response.status_code, 200, response.data)
+
+        self.assertEqual(self._search([('customTags', 'x')]), ['network01', 'network02'])
+        self.assertEqual(self._search([('customTags', 'x'), ('customTags', 'y')]), ['network01'])
+        self.assertEqual(self._search([('customTags', '!x')]), ['server01'])
+        self.assertEqual(self._search([('customTags!', 'y')]), ['network02'])
+        self.assertEqual(self._search([('customTags', 'x'), ('customTags', '!y')]), ['network02'])
+        # customTags and tag are independent filters on different columns
+        self.assertEqual(self._search([('customTags', 'y'), ('tag', 'bb')]), ['network01', 'server01'])
+        self.assertEqual(self._search([('customTags', 'y'), ('tag', '!a')]), ['server01'])
+
+    def test_custom_tags_exclude_includes_alerts_without_custom_tags(self):
+        # custom_tags is NULL until an alert is first tagged
+        self.assertEqual(self._search([('customTags', '!x')]), ['network01', 'network02', 'server01'])
+        self.assertEqual(self._search([('customTags!', 'x')]), ['network01', 'network02', 'server01'])
+
+        response = self.client.put(f'/alert/{self.ids["network01"]}/tag', json={'tags': ['x']})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self._search([('customTags', '!x')]), ['network02', 'server01'])
+
+        # untagging the last custom tag leaves custom_tags NULL again
+        response = self.client.put(f'/alert/{self.ids["network01"]}/untag', json={'tags': ['x']})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self._search([('customTags', '!x')]), ['network01', 'network02', 'server01'])
+
+    def test_service_and_tag_combined(self):
+        self.assertEqual(self._search([('service', 'Core'), ('tag', 'ccc')]), ['network02', 'server01'])
+        self.assertEqual(self._search([('service', 'Core'), ('service', '!Server'), ('tag', '!ccc')]), ['network01'])
+        self.assertEqual(self._search([('service!', 'Shared'), ('tag!', 'a')]), ['server01'])
+
+    def test_dotted_filter_param_rejected(self):
+        for field in ['tag.foo', 'service.foo', 'resource.foo']:
+            response = self.client.get('/alerts', query_string=MultiDict([(field, 'x')]))
+            self.assertEqual(response.status_code, 400, field)
+
+    def test_tag_filters_use_distinct_vars(self):
+        if not self.app.config['DATABASE_URL'].startswith('postgres'):
+            self.skipTest('postgres only')
+        with self.app.test_request_context():
+            query = qb.alerts.from_params(MultiDict([
+                ('tag', 'a'), ('tag', '!b'), ('tag!', 'c'), ('tags', 'd'), ('tags', '!e'),
+            ]))
+        self.assertEqual(query.vars['tag'], ['a'])
+        self.assertEqual(query.vars['not_tag'], ['b', 'c'])
+        self.assertEqual(query.vars['tags'], ['d'])
+        self.assertEqual(query.vars['not_tags'], ['e'])
+        self.assertEqual(query.where.count("NOT COALESCE(tags, '{}') @>"), 1)
+
+    def test_service_excludes_use_distinct_vars(self):
+        if not self.app.config['DATABASE_URL'].startswith('postgres'):
+            self.skipTest('postgres only')
+        with self.app.test_request_context():
+            query = qb.alerts.from_params(MultiDict([('service!', 'a'), ('service', '!b')]))
+        bound = [v for v in query.vars.values() if isinstance(v, list)]
+        self.assertIn(['a'], bound)
+        self.assertIn(['b'], bound)
+        self.assertEqual(query.where.count("NOT COALESCE(service, '{}') &&"), 2)
