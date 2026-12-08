@@ -100,6 +100,36 @@ class UsersTestCase(unittest.TestCase):
         self.assertEqual(data['user']['roles'], ['devops', 'operator', 'user'])
         self.assertEqual(data['user']['email_verified'], False)
 
+    def test_reserved_login(self):
+
+        # cannot create a user with the login reserved for the application
+        for login in ['alerta:system', 'Alerta:System']:
+            payload = {
+                'name': 'Not Alerta',
+                'login': login,
+                'email': 'not-alerta@alerta.io',
+                'password': 'p8ssw0rd',
+                'roles': ['user']
+            }
+            response = self.client.post('/user', data=json.dumps(payload), headers=self.headers)
+            self.assertEqual(response.status_code, 400, response.data)
+            self.assertIn('reserved', json.loads(response.data.decode('utf-8'))['message'])
+
+        # cannot rename an existing user to it either
+        payload = {
+            'name': 'Jane Doe',
+            'email': 'jane@alerta.io',
+            'password': 'p8ssw0rd',
+            'roles': ['user']
+        }
+        response = self.client.post('/user', data=json.dumps(payload), headers=self.headers)
+        self.assertEqual(response.status_code, 201, response.data)
+        user_id = json.loads(response.data.decode('utf-8'))['id']
+
+        response = self.client.put(f'/user/{user_id}', data=json.dumps({'login': 'alerta:system'}), headers=self.headers)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('reserved', json.loads(response.data.decode('utf-8'))['message'])
+
     def test_user_attributes(self):
 
         payload = {
