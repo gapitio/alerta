@@ -45,7 +45,7 @@ def create_user():
     try:
         user = user.create()
     except Exception as e:
-        ApiError(str(e), 500)
+        raise ApiError(str(e), 500)
 
     # if email verification is enforced, send confirmation email
     if current_app.config['EMAIL_VERIFICATION'] and not user.email_verified:
