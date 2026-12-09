@@ -1222,3 +1222,41 @@ class NotificationRuleTestCase(unittest.TestCase):
         self.assertNotIn(exclude_any_rule, active_notification_rules)
         self.assertNotIn(exclude_full_rule, active_notification_rules)
         self.assertNotIn(exclude_two_rule, active_notification_rules)
+
+    def test_active_rules_not_duplicated(self):
+        rule = {
+            'environment': 'Production',
+            'channelId': 'SMS_Channel',
+            'receivers': [],
+            'triggers': [
+                {'to_severity': ['major']},
+                {'to_severity': ['major', 'critical']},
+                {'status': ['ack']},
+                {'status': ['ack', 'closed']},
+            ],
+            'tags': [
+                {'all': ['network']},
+                {'any': ['network', 'core']},
+            ],
+        }
+        alert_base = {
+            'environment': 'Production',
+            'resource': 'notification_net',
+            'event': 'notification_down',
+            'severity': 'major',
+            'service': ['Network'],
+            'tags': ['network', 'core'],
+        }
+
+        self.create_api_obj('/notificationchannels', self.sms_channel, self.headers)
+        rule_data = self.create_api_obj('/notificationrules', rule, self.headers)['notificationRule']
+
+        # two severity triggers x two tag groups match, but the rule should only be returned once
+        alert = self.create_api_obj('/alert', alert_base, self.headers)['alert']
+        active = self.create_api_obj('/notificationrules/active', alert, self.headers, 200)['notificationRules']
+        self.assertEqual([r['id'] for r in active], [rule_data['id']])
+
+        # two status triggers x two tag groups match, but the rule should only be returned once
+        self.update_api_obj(f'/alert/{alert["id"]}/action', {'action': 'ack'}, self.headers)
+        active_status = self.create_api_obj('/notificationrules/activestatus', alert, self.headers, 200)['notificationRules']
+        self.assertEqual([r['id'] for r in active_status], [rule_data['id']])
