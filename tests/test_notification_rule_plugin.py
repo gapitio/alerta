@@ -290,7 +290,7 @@ class ChannelNotificationTestCase(unittest.TestCase):
         self.assertEqual(history[0]['alert'], alert_id)
         self.assertFalse(history[0]['sent'])
         self.assertEqual(history[0]['receiver'], '4711111111')
-        self.assertEqual(history[0]['error'], '{"error": "Unauthorized"}')
+        self.assertEqual(history[0]['error'], 'Failed to send notification with response code 401: {"error": "Unauthorized"}')
 
     @patch('alerta.plugins.notification_rule.requests.post')
     def test_sms_eagle_channel_connect_timeout(self, mock_post):
@@ -467,7 +467,10 @@ class ChannelNotificationTestCase(unittest.TestCase):
 
         self.assertEqual(len(history), 1)
         self.assertFalse(history[0]['sent'])
-        self.assertEqual(history[0]['error'], 'Got status code 400 with error code 21211: Invalid To number')
+        self.assertEqual(
+            history[0]['error'],
+            'Failed to send notification with response code 400. Twilio error: 21211: Invalid To number. More info: https://www.twilio.com/docs/errors/21211',
+        )
 
     @patch('alerta.plugins.notification_rule.requests.post')
     def test_twilio_sms_channel_non_json_response(self, mock_post):
@@ -521,7 +524,7 @@ class ChannelNotificationTestCase(unittest.TestCase):
         self.assert_post_timeouts(mock_post)
         self.assertEqual(len(history), 1)
         self.assertFalse(history[0]['sent'])
-        self.assertEqual(history[0]['error'], 'Got status code 400: Invalid from address')
+        self.assertEqual(history[0]['error'], 'Failed to send notification with response code 400. message: Invalid from address')
 
     @patch('alerta.plugins.notification_rule.requests.post')
     def test_sendgrid_channel_non_json_response(self, mock_post):
@@ -533,7 +536,7 @@ class ChannelNotificationTestCase(unittest.TestCase):
 
         self.assertEqual(len(history), 1)
         self.assertFalse(history[0]['sent'])
-        self.assertIn('Got status code 502', history[0]['error'])
+        self.assertEqual(history[0]['error'], 'Failed to send notification with response code 502')
 
     @patch('alerta.plugins.notification_rule.requests.post')
     def test_sendgrid_channel_connect_timeout(self, mock_post):
@@ -578,7 +581,7 @@ class ChannelNotificationTestCase(unittest.TestCase):
         mock_smtp.assert_called_once_with('smtp.example.com', timeout=10)
         self.assertEqual(len(history), 1)
         self.assertFalse(history[0]['sent'])
-        self.assertEqual(history[0]['error'], 'timed out')
+        self.assertEqual(history[0]['error'], 'Failed to send mail')
 
     @patch('alerta.plugins.notification_rule.requests.post')
     def test_link_mobility_xml_channel_read_timeout(self, mock_post):
@@ -617,7 +620,7 @@ class ChannelNotificationTestCase(unittest.TestCase):
 
         self.assertEqual(len(history), 1)
         self.assertFalse(history[0]['sent'])
-        self.assertEqual(history[0]['error'], 'Unable to connect to host')
+        self.assertEqual(history[0]['error'], 'Failed to send sms')
 
     def my_link_post(self, sms_response=None, token_error=None, sms_error=None):
         def fake_post(url, *args, **kwargs):
@@ -723,7 +726,7 @@ class ChannelNotificationTestCase(unittest.TestCase):
         self.assert_post_timeouts(mock_post)
         self.assertEqual(len(history), 1)
         self.assertFalse(history[0]['sent'])
-        self.assertEqual(history[0]['error'], 'Unauthorized')
+        self.assertEqual(history[0]['error'], 'Failed to send notification with response code 401')
 
     @patch('alerta.plugins.notification_rule.requests.post')
     def test_my_link_bearer_non_json_response_does_not_fail_alert(self, mock_post):
