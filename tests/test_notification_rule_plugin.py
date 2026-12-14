@@ -389,3 +389,383 @@ class ChannelNotificationTestCase(unittest.TestCase):
         not_a_dict = by_receiver['unknown']
         self.assertFalse(not_a_dict['sent'])
         self.assertEqual(not_a_dict['error'], 'Unexpected entry: garbage')
+
+    def create_channel_rule(self, channel: dict, receivers: 'list[str]') -> str:
+        notification_rule = {
+            'environment': 'Production',
+            'channelId': channel['id'],
+            'service': ['Core'],
+            'receivers': receivers,
+        }
+        self.create_api_obj('/notificationchannels', channel, self.headers)
+        return self.create_api_obj('/notificationrules', notification_rule, self.headers)['id']
+
+    def create_twilio_rule(self, receivers: 'list[str]') -> str:
+        return self.create_channel_rule({
+            'id': 'twilio',
+            'sender': '+4700000000',
+            'type': 'twilio_sms',
+            'apiToken': 'twilio_token',
+            'apiSid': 'twilio_sid',
+        }, receivers)
+
+    def create_sendgrid_rule(self, receivers: 'list[str]') -> str:
+        return self.create_channel_rule({
+            'id': 'sendgrid',
+            'sender': 'alerta@example.com',
+            'type': 'sendgrid',
+            'apiToken': 'sendgrid_token',
+        }, receivers)
+
+    def create_my_link_rule(self, receivers: 'list[str]') -> str:
+        return self.create_channel_rule({
+            'id': 'my_link',
+            'sender': 'Alerta',
+            'type': 'my_link',
+            'apiToken': 'client_secret',
+            'apiSid': 'client_id',
+        }, receivers)
+
+    @staticmethod
+    def json_response(status_code: int, body) -> MagicMock:
+        return MagicMock(status_code=status_code, content=json.dumps(body).encode(), json=lambda: body)
+
+    @staticmethod
+    def non_json_response(status_code: int, content: bytes) -> MagicMock:
+        response = MagicMock(status_code=status_code, content=content)
+        response.json.side_effect = requests.exceptions.JSONDecodeError('Expecting value', content.decode(), 0)
+        return response
+
+    def assert_post_timeouts(self, mock_post: MagicMock):
+        self.assertTrue(mock_post.call_args_list)
+        for call in mock_post.call_args_list:
+            self.assertEqual(call.kwargs.get('timeout'), (2, 10), f'requests.post to {call.args[0]} has no timeout')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_twilio_sms_channel_success(self, mock_post):
+        mock_post.return_value = self.json_response(201, {'sid': 'SM101'})
+        notification_rule_id = self.create_twilio_rule(['+4711111111'])
+
+        alert_id = self.create_api_obj('/alert', self.prod_alert, self.headers)['id']
+        history = self.wait_for_history(1)
+
+        self.assert_post_timeouts(mock_post)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]['rule'], notification_rule_id)
+        self.assertEqual(history[0]['alert'], alert_id)
+        self.assertTrue(history[0]['sent'])
+        self.assertEqual(history[0]['receiver'], '+4711111111')
+        self.assertEqual(history[0]['id'], 'SM101')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_twilio_sms_channel_error_response(self, mock_post):
+        mock_post.return_value = self.json_response(400, {'code': 21211, 'message': 'Invalid To number', 'more_info': 'https://www.twilio.com/docs/errors/21211'})
+        self.create_twilio_rule(['+4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Got status code 400 with error code 21211: Invalid To number')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_twilio_sms_channel_non_json_response(self, mock_post):
+        mock_post.return_value = self.non_json_response(502, b'<html>Bad Gateway</html>')
+        self.create_twilio_rule(['+4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertIn('Unable to decode response from twilio', history[0]['error'])
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_twilio_sms_channel_connect_timeout(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ConnectTimeout('timed out')
+        self.create_twilio_rule(['+4711111111', '+4722222222'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(2)
+
+        self.assert_post_timeouts(mock_post)
+        self.assertEqual(len(history), 2)
+        # one row per number, each with the plain number as receiver
+        self.assertCountEqual([entry['receiver'] for entry in history], ['+4711111111', '+4722222222'])
+        for entry in history:
+            self.assertFalse(entry['sent'])
+            self.assertEqual(entry['error'], 'Unable to connect to twilio')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_twilio_sms_channel_read_timeout(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ReadTimeout('read timed out')
+        self.create_twilio_rule(['+4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['receiver'], '+4711111111')
+        self.assertEqual(history[0]['error'], 'Unable to confirm response from twilio')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sendgrid_channel_error_response(self, mock_post):
+        mock_post.return_value = self.json_response(400, {'errors': [{'message': 'Invalid from address', 'field': 'from', 'help': None}]})
+        self.create_sendgrid_rule(['ops@example.com'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assert_post_timeouts(mock_post)
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Got status code 400: Invalid from address')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sendgrid_channel_non_json_response(self, mock_post):
+        mock_post.return_value = self.non_json_response(502, b'<html>Bad Gateway</html>')
+        self.create_sendgrid_rule(['ops@example.com'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertIn('Got status code 502', history[0]['error'])
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sendgrid_channel_connect_timeout(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ConnectTimeout('timed out')
+        self.create_sendgrid_rule(['ops@example.com'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['receiver'], 'ops@example.com')
+        self.assertEqual(history[0]['error'], 'Unable to connect to host')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_sendgrid_channel_read_timeout(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ReadTimeout('read timed out')
+        self.create_sendgrid_rule(['ops@example.com'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unable to confirm response from sendgrid')
+
+    @patch('alerta.plugins.notification_rule.smtplib.SMTP_SSL')
+    def test_smtp_channel_timeout(self, mock_smtp):
+        mock_smtp.side_effect = TimeoutError('timed out')
+        self.create_channel_rule({
+            'id': 'smtp',
+            'sender': 'alerta@example.com',
+            'type': 'smtp',
+            'host': 'smtp.example.com',
+            'apiToken': 'password',
+            'apiSid': 'user',
+        }, ['ops@example.com'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        mock_smtp.assert_called_once_with('smtp.example.com', timeout=10)
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'timed out')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_link_mobility_xml_channel_read_timeout(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ReadTimeout('read timed out')
+        self.create_channel_rule({
+            'id': 'link_mobility_xml',
+            'sender': 'Alerta',
+            'type': 'link_mobility_xml',
+            'host': 'https://xml.example.com/send',
+            'apiToken': 'password',
+            'apiSid': 'user',
+        }, ['+4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assert_post_timeouts(mock_post)
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unable to confirm response from "link mobility"')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_link_mobility_xml_channel_connect_timeout(self, mock_post):
+        mock_post.side_effect = requests.exceptions.ConnectTimeout('timed out')
+        self.create_channel_rule({
+            'id': 'link_mobility_xml',
+            'sender': 'Alerta',
+            'type': 'link_mobility_xml',
+            'host': 'https://xml.example.com/send',
+            'apiToken': 'password',
+            'apiSid': 'user',
+        }, ['+4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unable to connect to host')
+
+    def my_link_post(self, sms_response=None, token_error=None, sms_error=None):
+        def fake_post(url, *args, **kwargs):
+            if url.startswith('https://sso.linkmobility.com'):
+                if token_error:
+                    raise token_error
+                return self.json_response(200, {'access_token': 'bearer_token', 'expires_in': 3600})
+            if sms_error:
+                raise sms_error
+            return sms_response
+        return fake_post
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_my_link_channel_success(self, mock_post):
+        mock_post.side_effect = self.my_link_post(sms_response=self.json_response(202, {'messages': [
+            {'recipient': '+4711111111', 'messageId': 'msg-1'},
+            {'recipient': '+4722222222', 'messageId': 'msg-2'},
+        ]}))
+        notification_rule_id = self.create_my_link_rule(['+4711111111', '+4722222222'])
+
+        alert_id = self.create_api_obj('/alert', self.prod_alert, self.headers)['id']
+        history = self.wait_for_history(2)
+
+        self.assert_post_timeouts(mock_post)
+        self.assertEqual(mock_post.call_args.kwargs['headers']['Authorization'], 'Bearer bearer_token')
+        self.assertEqual(len(history), 2)
+        by_receiver = {entry['receiver']: entry for entry in history}
+        self.assertCountEqual(by_receiver, ['+4711111111', '+4722222222'])
+        for entry in history:
+            self.assertTrue(entry['sent'])
+            self.assertEqual(entry['rule'], notification_rule_id)
+            self.assertEqual(entry['alert'], alert_id)
+        self.assertEqual(by_receiver['+4711111111']['id'], 'msg-1')
+        self.assertEqual(by_receiver['+4722222222']['id'], 'msg-2')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_my_link_channel_partially_confirmed(self, mock_post):
+        mock_post.side_effect = self.my_link_post(sms_response=self.json_response(202, {'messages': [
+            {'recipient': '+4711111111', 'messageId': 'msg-1'},
+            {'messageId': 'msg-2'},
+        ]}))
+        self.create_my_link_rule(['+4711111111', '+4722222222'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(2)
+
+        self.assertEqual(len(history), 2)
+        by_receiver = {entry['receiver']: entry for entry in history}
+        self.assertTrue(by_receiver['+4711111111']['sent'])
+        self.assertFalse(by_receiver['+4722222222']['sent'])
+        self.assertIn('Failed to confirm', by_receiver['+4722222222']['error'])
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_my_link_channel_response_without_messages(self, mock_post):
+        mock_post.side_effect = self.my_link_post(sms_response=self.json_response(202, {'status': 'accepted'}))
+        self.create_my_link_rule(['+4711111111', '+4722222222'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        # a single failure row for the batch, not one per number on top of it
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertCountEqual(history[0]['receiver'].split(','), ['+4711111111', '+4722222222'])
+        self.assertIn('Failed to confirm', history[0]['error'])
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_my_link_channel_non_json_response(self, mock_post):
+        mock_post.side_effect = self.my_link_post(sms_response=self.non_json_response(202, b'<html>Accepted</html>'))
+        self.create_my_link_rule(['+4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unable to decode response from "my link"')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_my_link_channel_read_timeout(self, mock_post):
+        mock_post.side_effect = self.my_link_post(sms_error=requests.exceptions.ReadTimeout('read timed out'))
+        self.create_my_link_rule(['+4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unable to confirm response from "my link"')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_my_link_bearer_timeout_does_not_fail_alert(self, mock_post):
+        mock_post.side_effect = self.my_link_post(
+            sms_response=MagicMock(status_code=401, content=b'Unauthorized'),
+            token_error=requests.exceptions.ConnectTimeout('timed out'),
+        )
+        self.create_my_link_rule(['+4711111111'])
+
+        # the bearer request runs while the alert is received: a timeout there must not fail the request
+        self.create_api_obj('/alert', self.prod_alert, self.headers, 201)
+        history = self.wait_for_history(1)
+
+        self.assert_post_timeouts(mock_post)
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+        self.assertEqual(history[0]['error'], 'Unauthorized')
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_my_link_bearer_non_json_response_does_not_fail_alert(self, mock_post):
+        def fake_post(url, *args, **kwargs):
+            if url.startswith('https://sso.linkmobility.com'):
+                return self.non_json_response(200, b'<html>Login</html>')
+            return MagicMock(status_code=401, content=b'Unauthorized')
+        mock_post.side_effect = fake_post
+        self.create_my_link_rule(['+4711111111'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers, 201)
+        history = self.wait_for_history(1)
+
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]['sent'])
+
+    @patch('alerta.plugins.notification_rule.requests.post')
+    def test_failed_channel_does_not_block_other_rules(self, mock_post):
+        def fake_post(url, *args, **kwargs):
+            if url.startswith('https://api.twilio.com'):
+                raise requests.exceptions.ConnectTimeout('timed out')
+            return self.json_response(200, [{'message': 'OK', 'number': '4733333333', 'id': 201}])
+        mock_post.side_effect = fake_post
+        twilio_rule_id = self.create_twilio_rule(['+4711111111'])
+        eagle_rule_id = self.create_sms_eagle_rule(['4733333333'])
+
+        self.create_api_obj('/alert', self.prod_alert, self.headers)
+        history = self.wait_for_history(2)
+
+        self.assertEqual(len(history), 2)
+        by_rule = {entry['rule']: entry for entry in history}
+        self.assertFalse(by_rule[twilio_rule_id]['sent'])
+        self.assertEqual(by_rule[twilio_rule_id]['error'], 'Unable to connect to twilio')
+        self.assertTrue(by_rule[eagle_rule_id]['sent'])
+
+    def test_check_keys(self):
+        # imported here: the plugin module can only be imported once create_app (in setUp) has loaded the views
+        from alerta.plugins.notification_rule import check_keys
+
+        self.assertTrue(check_keys({'a': 1, 'b': None}, 'a', 'b'))
+        self.assertTrue(check_keys({'a': 1}))
+        self.assertFalse(check_keys({'a': 1}, 'a', 'b'))
+        self.assertFalse(check_keys(['a', 'b'], 'a'))
+        self.assertFalse(check_keys('ab', 'a'))
+        self.assertFalse(check_keys(None, 'a'))
