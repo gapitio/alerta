@@ -57,7 +57,7 @@ def make_call(message: str, channel: NotificationChannel, receiver: str, fernet:
     account_sid = channel.platform_id or api_sid
     api_token = fernet.decrypt(channel.api_token.encode()).decode()
     send_sms(message, channel, receiver, fernet)
-    return requests.post(f'{TWILIO_BASE_URL}/{account_sid}/Calls.json', data=data, headers={'Content-Encoding': 'application/json'}, auth=(api_sid, api_token))
+    return requests.post(f'{TWILIO_BASE_URL}/{account_sid}/Calls.json', data=data, headers={'Content-Encoding': 'application/json'}, auth=(api_sid, api_token), timeout=(2, 10))
 
 
 def send_sms(message: str, channel: NotificationChannel, receiver: str, fernet: Fernet, **kwargs):
@@ -67,7 +67,11 @@ def send_sms(message: str, channel: NotificationChannel, receiver: str, fernet: 
     api_sid = fernet.decrypt(channel.api_sid.encode()).decode()
     account_sid = channel.platform_id or api_sid
     api_token = fernet.decrypt(channel.api_token.encode()).decode()
-    return requests.post(f'{TWILIO_BASE_URL}/{account_sid}/Messages.json', data=data, headers={'Content-Encoding': 'application/json'}, auth=(api_sid, api_token))
+    return requests.post(f'{TWILIO_BASE_URL}/{account_sid}/Messages.json', data=data, headers={'Content-Encoding': 'application/json'}, auth=(api_sid, api_token), timeout=(2, 10))
+
+
+def check_keys(obj, *keys: str):
+    return isinstance(obj, dict) and len([key for key in keys if key in obj]) == len(keys)
 
 
 def send_sms_eagle(message: str, channel: NotificationChannel, receivers: 'list[str]', fernet: Fernet, **kwargs):
@@ -88,12 +92,18 @@ def update_bearer(channel: NotificationChannel, fernet):
         now = datetime.now()
         if channel.bearer is None or channel.bearer_timeout < (now + timedelta(0, 600)):
             response = mylink_bearer_request(channel, fernet)
-            if response.status_code == 200:
-                data = response.json()
-                bearer = data['access_token']
-                timeout = now + timedelta(0, data['expires_in'])
-                channel = channel.update_bearer(bearer, timeout)
-                LOG.info(f'Updated access_token for myLink channel {channel.id}')
+            if response is None:
+                return channel
+            elif response.status_code == 200:
+                try:
+                    data = response.json()
+                    bearer = data['access_token']
+                    timeout = now + timedelta(0, data['expires_in'])
+                except (ValueError, KeyError):
+                    LOG.error(f'Failed to update access token for myLink channel {channel.id}. Unable to decode response: {response.status_code} {response.content}')
+                else:
+                    channel = channel.update_bearer(bearer, timeout)
+                    LOG.info(f'Updated access_token for myLink channel {channel.id}')
             else:
                 LOG.error(f'Failed to update access token for myLink channel {channel.id} with response: {response.status_code} {response.content}')
     return channel
@@ -107,9 +117,12 @@ def mylink_bearer_request(channel: NotificationChannel, fernet: Fernet):
             'grant_type': 'client_credentials'
         }
         headers = {'Content-Type': 'application/x-www-form-urlencoded'}
-        return requests.post('https://sso.linkmobility.com/auth/realms/CPaaS/protocol/openid-connect/token', headers=headers, data=data)
+        return requests.post('https://sso.linkmobility.com/auth/realms/CPaaS/protocol/openid-connect/token', headers=headers, data=data, timeout=(2, 10))
     except InvalidToken:
         LOG.error('NotificationChannel: Failed to decrypt authentication keys. Hint: check that NOTIFICATION_KEY environment variable is set and unchanged since the channel was made')
+        return
+    except requests.RequestException as e:
+        LOG.error('NotificationChannel: Failed to update bearer for channel %s due to %s', channel.id, e)
         return
 
 
@@ -117,7 +130,7 @@ def send_mylink_sms(message: str, channel: NotificationChannel, receivers: 'list
     bearer = channel.bearer
     data = json.dumps([{'recipient': receiver, 'content': {'text': message, 'options': {'sms.sender': channel.sender}}} for receiver in receivers])
     headers = {'Content-Type': 'application/json', 'Authorization': f'Bearer {bearer}'}
-    return requests.post('https://api.linkmobility.com/sms/v1', data=data, headers=headers)
+    return requests.post('https://api.linkmobility.com/sms/v1', data=data, headers=headers, timeout=(2, 10))
 
 
 def send_link_mobility_xml(message: str, channel: NotificationChannel, receivers: 'list[str]', fernet: Fernet, **kwargs):
@@ -135,11 +148,11 @@ def send_link_mobility_xml(message: str, channel: NotificationChannel, receivers
     data = xml_string.replace('{', '%(').replace('}', ')s') % content
 
     headers = {'Content-Type': 'application/xml; charset=UTF-8'}
-    return requests.post(f'{channel.host}', data.encode('utf-8'), headers=headers, verify=channel.verify if channel.verify is None or channel.verify.lower() != 'false' else False)
+    return requests.post(f'{channel.host}', data.encode('utf-8'), headers=headers, verify=channel.verify if channel.verify is None or channel.verify.lower() != 'false' else False, timeout=(2, 10))
 
 
 def send_smtp_mail(message: str, channel: NotificationChannel, receivers: set, fernet: Fernet, subject: str, **kwargs):
-    server = smtplib.SMTP_SSL(channel.host)
+    server = smtplib.SMTP_SSL(channel.host, timeout=10)
     api_sid = fernet.decrypt(channel.api_sid.encode()).decode()
     api_token = fernet.decrypt(channel.api_token.encode()).decode()
     server.login(api_sid, api_token)
@@ -161,7 +174,7 @@ def send_email(message: str, channel: NotificationChannel, receivers: set, ferne
         'Content-Type': 'application/json',
         'Authorization': f'Bearer {api_token}',
     }
-    return requests.post('https://api.sendgrid.com/v3/mail/send', json=data, headers=headers)
+    return requests.post('https://api.sendgrid.com/v3/mail/send', json=data, headers=headers, timeout=(2, 10))
 
 
 def get_message_obj(alertobj: 'dict') -> 'dict':
@@ -219,14 +232,29 @@ def handle_channel(message: str, channel: NotificationChannel, notification_rule
         try:
             response = send_email(message, channel, mails, fernet, subject)
             if response.status_code != 202:
-                data = response.json()['errors'][0]
-                log_notification(False, message, channel, notification_rule.id, alert, mails, f'Got status code {response.status_code}: {data["message"]}')
-                LOG.error('NotificationRule: %s', f'Got status code {response.status_code}: {data["message"]} for field {data["field"]} With help: {data["help"]}')
+                try:
+                    data = response.json()['errors'][0]
+                    if check_keys(data, 'message', 'field', 'help'):
+                        log_notification(False, message, channel, notification_rule.id, alert, mails, f'Got status code {response.status_code}: {data["message"]}')
+                        LOG.error('NotificationRule: %s', f'Got status code {response.status_code}: {data["message"]} for field {data["field"]} With help: {data["help"]}')
+                    else:
+                        log_notification(False, message, channel, notification_rule.id, alert, mails, f'Got status code {response.status_code}: Unable to get more info from response')
+                        LOG.error('NotificationRule: %s', f'Got status code {response.status_code}: {response.content}')
+
+                except (ValueError, KeyError, IndexError, TypeError):
+                    log_notification(False, message, channel, notification_rule.id, alert, mails, f'Got status code {response.status_code}. Unable to get more info from response')
+                    LOG.error('NotificationRule: %s', f'Got status code {response.status_code}: {response.content}')
             else:
                 log_notification(True, message, channel, notification_rule.id, alert, mails)
         except InvalidToken:
             log_notification(False, message, channel, notification_rule.id, alert, mails, 'NotificationChannel: Failed to decrypt authentication keys')
             LOG.error('NotificationChannel: Failed to decrypt authentication keys. Hint: check that NOTIFICATION_KEY environment variable is set and unchanged since the channel was made')
+        except requests.exceptions.ReadTimeout as e:
+            log_notification(False, message, channel, notification_rule.id, alert, mails, error='Unable to confirm response from sendgrid')
+            LOG.error(f"NotificationChannel: Response from sendgrid timed out. Unable to confirm whether messages has been received by sendgrid. {e}")
+        except requests.exceptions.RequestException as e:
+            log_notification(False, message, channel, notification_rule.id, alert, mails, error='Unable to connect to host')
+            LOG.error(f"NotificationChannel: Failed to send mail. {e}")
 
     elif notification_type == 'smtp':
         if len(mails) == 0:
@@ -250,17 +278,35 @@ def handle_channel(message: str, channel: NotificationChannel, notification_rule
                     response = make_call(message, channel, number, fernet)
                 elif 'sms' in notification_type:
                     response = send_sms(message, channel, number, fernet)
-
-                response_data = response.json()
+                try:
+                    response_data = response.json()
+                    if not isinstance(response_data, dict):
+                        log_notification(False, message, channel, notification_rule.id, alert, [number], error='Unable to decode response from twilio')
+                        LOG.error('NotificationChannel: %s', f"Failed to decode the response from twilio: {response.content}")
+                        continue
+                except ValueError:
+                    log_notification(False, message, channel, notification_rule.id, alert, [number], error='Unable to decode response from twilio')
+                    LOG.error('NotificationChannel: %s', f"Failed to decode the response from twilio: {response.content}")
+                    continue
                 if response.status_code != 201:
-                    log_notification(False, message, channel, notification_rule.id, alert, [number], error=f"Got status code {response.status_code} with error code {response_data['code']}: {response_data['message']}")
-                    LOG.error('NotificationRule: %s', f"Got status code {response.status_code} with error code {response_data['code']}: {response_data['message']}. More info: {response_data['more_info']}")
+                    if check_keys(response_data, 'message', 'code'):
+                        log_notification(False, message, channel, notification_rule.id, alert, [number], error=f"Got status code {response.status_code} with error code {response_data['code']}: {response_data['message']}")
+                        LOG.error('NotificationRule: %s', f"Got status code {response.status_code} with error code {response_data['code']}: {response_data['message']}. More info: {response_data.get('more_info')}")
+                    else:
+                        log_notification(False, message, channel, notification_rule.id, alert, [number], error=f"Got status code: {response.status_code}. Unable to decode response from twilio")
+                        LOG.error('NotificationRule: %s', f"Got status code {response.status_code} with response {response.content}")
                 else:
-                    log_notification(True, message, channel, notification_rule.id, alert, [number], id=response_data['sid'])
+                    log_notification(True, message, channel, notification_rule.id, alert, [number], id=response_data.get('sid'))
 
             except InvalidToken:
                 LOG.error('NotificationChannel: Failed to decrypt authentication keys. Hint: check that NOTIFICATION_KEY environment variable is set and unchanged since the channel was made')
                 log_notification(False, message, channel, notification_rule.id, alert, [number], error='NotificationChannel: Failed to decrypt authentication keys')
+            except requests.exceptions.ReadTimeout as e:
+                log_notification(False, message, channel, notification_rule.id, alert, [number], error='Unable to confirm response from twilio')
+                LOG.error(f"NotificationChannel: Response from twilio timed out. Unable to confirm whether messages has been received by twilio. {e}")
+            except requests.exceptions.RequestException as e:
+                log_notification(False, message, channel, notification_rule.id, alert, [number], error='Unable to connect to twilio')
+                LOG.error(f"NotificationChannel: Failed to send sms. {e}")
 
     elif notification_type == 'link_mobility_xml':
         if len(phone_numbers) == 0:
@@ -276,19 +322,50 @@ def handle_channel(message: str, channel: NotificationChannel, notification_rule
         except InvalidToken:
             log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='NotificationChannel: Failed to decrypt authentication keys')
             LOG.error('NotificationChannel: Failed to decrypt authentication keys. Hint: check that NOTIFICATION_KEY environment variable is set and unchanged since the channel was made')
+        except requests.exceptions.ReadTimeout as e:
+            log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='Unable to confirm response from "link mobility"')
+            LOG.error(f"NotificationChannel: Response from device timed out. Unable to confirm whether messages has been received by device. {e}")
+        except requests.exceptions.RequestException as e:
+            log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='Unable to connect to host')
+            LOG.error(f"NotificationChannel: Failed to send sms. {e}")
 
     elif notification_type == 'my_link':
         if len(phone_numbers) == 0:
             return
-        response = send_mylink_sms(message, channel, phone_numbers, fernet)
-        if response.status_code != 202:
-            LOG.error(f'Failed to send myLink message with response: {response.content}')
-            for number in phone_numbers:
-                log_notification(False, message, channel, notification_rule.id, alert, [number], error=response.content.decode())
-        else:
-            LOG.info(f'Successfully Sent message to myLink with response: {response.content}')
-            for msg in response.json()['messages']:
-                log_notification(True, message, channel, notification_rule.id, alert, [msg['recipient']], id=msg['messageId'])
+        try:
+            response = send_mylink_sms(message, channel, phone_numbers, fernet)
+            if response.status_code != 202:
+                LOG.error(f'Failed to send myLink message with response: {response.content}')
+                for number in phone_numbers:
+                    log_notification(False, message, channel, notification_rule.id, alert, [number], error=response.content.decode())
+            else:
+                LOG.info(f'Successfully Sent message to myLink with response: {response.content}')
+                try:
+                    response_data = response.json()
+                    if check_keys(response_data, 'messages'):
+                        phone_numbers_confirmed = set()
+                        for msg in response_data['messages']:
+                            if check_keys(msg, 'recipient'):
+                                phone_numbers_confirmed.add(msg['recipient'])
+                                log_notification(True, message, channel, notification_rule.id, alert, [msg['recipient']], id=msg.get('messageId'))
+                            else:
+                                LOG.error('NotificationChannel(%s), NotificationRule(%s): Failed to find recipient in message obj: %s', channel.id, notification_rule.id, msg)
+                                continue
+                        if len(phone_numbers) != len(phone_numbers_confirmed):
+                            log_notification(False, message, channel, notification_rule.id, alert, [number for number in phone_numbers if number not in phone_numbers_confirmed], error='Failed to confirm whether message was sent')
+                    else:
+                        log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='Failed to confirm whether messages were sent')
+                        LOG.error('NotificationChannel(%s), NotificationRule(%s): Failed to confirm messages sent. Response from server: %s', channel.id, notification_rule.id, response.content)
+                except (ValueError, KeyError, TypeError) as e:
+                    log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='Unable to decode response from "my link"')
+                    LOG.error(f"NotificationChannel: Failed to decode response from my link. Unable to confirm whether messages has been received by the server. {e}")
+
+        except requests.exceptions.ReadTimeout as e:
+            log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='Unable to confirm response from "my link"')
+            LOG.error(f"NotificationChannel: Response from my link server timed out. Unable to confirm whether messages has been received by the server. {e}")
+        except requests.exceptions.RequestException as e:
+            log_notification(False, message, channel, notification_rule.id, alert, phone_numbers, error='Unable to connect to host')
+            LOG.error(f"NotificationChannel: Failed to send sms. {e}")
 
     elif notification_type == 'sms_eagle':
         if len(phone_numbers) == 0:
@@ -350,7 +427,7 @@ def handle_notifications(alert: 'Alert', notifications: 'list[tuple[Notification
     default_subject = 'Alerta Notification'
     for notification_rule, channel, users in notifications:
         if channel is None:
-            return
+            continue
 
         if notification_rule.use_oncall:
             users.update(on_users)
@@ -360,8 +437,11 @@ def handle_notifications(alert: 'Alert', notifications: 'list[tuple[Notification
             text if text != '' and text is not None else standard_message
         ) % msg_obj
         subject = (notification_rule.subject if notification_rule.subject != '' and notification_rule.subject is not None else default_subject) % msg_obj
-
-        handle_channel(message, channel, notification_rule, users, fernet, alert.id, subject)
+        try:
+            handle_channel(message, channel, notification_rule, users, fernet, alert.id, subject)
+        except Exception as e:
+            log_notification(False, message, channel, notification_rule.id, alert.id, ['Unknown'], error='Failed to send notification')
+            LOG.exception('NotificationChannel(%s), NotificationRule(%s): Unhandled error for notification channel type %s: %s', channel.id, notification_rule.id, channel.type, e)
 
 
 def handle_alert(alert: Alert, config, stat: str = ''):
